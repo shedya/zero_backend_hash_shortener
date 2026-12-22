@@ -8,7 +8,6 @@
     "not_found_handling": "single-page-application"
   },
   "routes": [
-    { "pattern": "zero_backend_hash_shortener.btw.cx/*", "zone_name": "btw.cx" },
-    { "pattern": "*.zero_backend_hash_shortener.btw.cx/*", "zone_name": "btw.cx" }
+    { "pattern": "*_zero-backend-hash-shortener.btw.cx/*", "zone_name": "btw.cx" }
   ]
 }
