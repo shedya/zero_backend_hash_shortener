@@ -1,0 +1,10 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "nuxt-hash-shortener",
+  "compatibility_date": "2026-12-22",
+  // 纯静态托管：不声明 main 入口与 run_worker_first，请求完全免费不限次数（0 Worker 额度消耗）
+  "assets": {
+    "directory": "./.output/public",
+    "not_found_handling": "single-page-application"
+  }
+}
