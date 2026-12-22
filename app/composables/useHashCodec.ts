@@ -1,4 +1,11 @@
 export type CharsetMode = 'unicode' | 'ascii'
+export type PrefixSeparator = 'auto' | '_' | '-' | '.'
+
+export const MAX_LONG_URL_LENGTH = 2048
+export const MAX_PASSWORD_LENGTH = 64
+export const DEFAULT_MAX_PREFIX_LENGTH = 20
+const DNS_MAX_LABEL_LENGTH = 63
+const DNS_MAX_HOSTNAME_LENGTH = 253
 
 export interface EncodeResult {
   normalizedUrl: string
@@ -11,7 +18,10 @@ export interface DetectedDomainInfo {
   isWeb: boolean
   protocol: string
   fullHost: string
-  rootHost: string
+  hostnameOnly: string
+  portSuffix: string
+  hasSubdomain: boolean
+  firstLabel: string
   pathname: string
 }
 
@@ -243,21 +253,27 @@ export function isSafeHttpUrl(url: string): boolean {
   }
 }
 
-export function cleanSubdomainPrefix(rawPrefix: string): string {
-  return (rawPrefix || '')
-    .trim()
-    .replace(/^https?:\/\//i, '')
-    .replace(/[#/?].*$/, '')
-    .replace(/^\.+|\.+$/g, '')
+function checkHasSubdomain(hostname: string): boolean {
+  const parts = hostname.split('.').filter(Boolean)
+  if (parts.length <= 2) return false
+  const isTwoPartPublicSuffix =
+    /\.(?:com|net|org|gov|edu|ac|co|idv)\.[a-z]{2}$/i.test(hostname) ||
+    /\.(?:eu\.org|us\.kg|pp\.ua|dpdns\.org|qzz\.io)$/i.test(hostname)
+  const rootLabelCount = isTwoPartPublicSuffix ? 3 : 2
+  return parts.length > rootLabelCount
 }
 
 export function getDetectedDomainInfo(): DetectedDomainInfo {
+  const fallbackHost = 'sub.yourdomain.com'
   if (typeof window === 'undefined') {
     return {
       isWeb: false,
       protocol: 'https:',
-      fullHost: 'yourdomain.com',
-      rootHost: 'yourdomain.com',
+      fullHost: fallbackHost,
+      hostnameOnly: fallbackHost,
+      portSuffix: '',
+      hasSubdomain: true,
+      firstLabel: 'sub',
       pathname: '/'
     }
   }
@@ -266,8 +282,11 @@ export function getDetectedDomainInfo(): DetectedDomainInfo {
   const isRealHost = Boolean(host) && host !== 'unused.url' && !host.endsWith('.usercontent.goog')
   const isWeb = (proto === 'http:' || proto === 'https:') && isRealHost
   const protocol = isWeb ? proto : 'https:'
-  const fullHost = isWeb ? host : 'yourdomain.com'
-  const rootHost = fullHost.replace(/^www\./i, '')
+  const fullHost = isWeb ? host : fallbackHost
+  const hostnameOnly = isWeb && window.location.hostname ? window.location.hostname : fallbackHost
+  const portSuffix = isWeb && window.location.port ? `:${window.location.port}` : ''
+  const hasSubdomain = checkHasSubdomain(hostnameOnly)
+  const firstLabel = hostnameOnly.split('.')[0] || ''
   const rawPath = isWeb && window.location.pathname ? window.location.pathname : '/'
   const normalizedPath = rawPath.replace(/\/index\.html?$/i, '/')
   const pathname = normalizedPath.startsWith('/') ? normalizedPath : '/' + normalizedPath
@@ -276,9 +295,46 @@ export function getDetectedDomainInfo(): DetectedDomainInfo {
     isWeb,
     protocol,
     fullHost,
-    rootHost,
+    hostnameOnly,
+    portSuffix,
+    hasSubdomain,
+    firstLabel,
     pathname
   }
+}
+
+export function resolveEffectiveSeparator(
+  info: DetectedDomainInfo,
+  mode: PrefixSeparator = 'auto'
+): '_' | '-' | '.' {
+  if (mode !== 'auto') return mode
+  // 若当前已是二级子域名（如 app.example.com），默认用 _ 拼接成 s_app.example.com，避免产生无 SSL 证书的三级子域名
+  // 若当前是裸根域名（如 example.com），则用 . 拼接成 s.example.com
+  return info.hasSubdomain ? '_' : '.'
+}
+
+export function computeMaxPrefixLength(
+  info: DetectedDomainInfo,
+  sep: '_' | '-' | '.'
+): number {
+  const byTotalHost = DNS_MAX_HOSTNAME_LENGTH - 1 - info.hostnameOnly.length
+  const bySingleLabel =
+    sep === '.'
+      ? DNS_MAX_LABEL_LENGTH
+      : DNS_MAX_LABEL_LENGTH - 1 - info.firstLabel.length
+  return Math.max(1, Math.min(DEFAULT_MAX_PREFIX_LENGTH, bySingleLabel, byTotalHost))
+}
+
+export function sanitizeSubdomainPrefix(rawPrefix: string, maxLen = DEFAULT_MAX_PREFIX_LENGTH): string {
+  // 仅保留合法子域名字符 a-z, 0-9, _, -，去除首尾连接符并严格限制长度
+  const cleaned = (rawPrefix || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//i, '')
+    .replace(/[#/?].*$/, '')
+    .replace(/[^a-z0-9_-]/g, '')
+    .replace(/^[_-]+/, '')
+  return cleaned.slice(0, Math.max(1, maxLen))
 }
 
 export function useHashCodec() {
@@ -287,8 +343,16 @@ export function useHashCodec() {
     password = '',
     charsetMode: CharsetMode = 'unicode'
   ): Promise<EncodeResult | null> {
-    let url = rawUrl.trim()
-    if (!url) return null
+    const urlTrimmed = rawUrl.trim()
+    if (!urlTrimmed) return null
+    if (Array.from(urlTrimmed).length > MAX_LONG_URL_LENGTH) {
+      throw new Error(`原链接长度超出 ${MAX_LONG_URL_LENGTH} 字符上限`)
+    }
+    if (password && Array.from(password).length > MAX_PASSWORD_LENGTH) {
+      throw new Error(`访问密码长度不能超过 ${MAX_PASSWORD_LENGTH} 字符`)
+    }
+
+    let url = urlTrimmed
     if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url)) {
       url = 'https://' + url
     }
@@ -349,6 +413,9 @@ export function useHashCodec() {
       raw = raw.slice(hashIdx + 1)
     }
     if (!raw) throw new Error('未检测到 # 后面的编码内容')
+    if (raw.length > MAX_LONG_URL_LENGTH * 4) {
+      throw new Error('短链编码长度异常，已拒绝解析')
+    }
 
     if (raw.includes('%')) {
       try {

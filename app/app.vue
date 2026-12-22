@@ -1,10 +1,15 @@
 <script setup lang="ts">
 import {
   DEMO_LONG_URL,
-  cleanSubdomainPrefix,
+  MAX_LONG_URL_LENGTH,
+  MAX_PASSWORD_LENGTH,
+  computeMaxPrefixLength,
   getDetectedDomainInfo,
+  resolveEffectiveSeparator,
+  sanitizeSubdomainPrefix,
   useHashCodec,
-  type CharsetMode
+  type CharsetMode,
+  type PrefixSeparator
 } from '~/composables/useHashCodec'
 
 const toast = useToast()
@@ -18,26 +23,47 @@ const isSimulationRedirect = ref(false)
 // 生成器表单状态
 const longUrl = ref(DEMO_LONG_URL)
 const subPrefix = ref('s')
+const separatorMode = ref<PrefixSeparator>('auto')
 const lockPassword = ref('')
 const charsetMode = ref<CharsetMode>('unicode')
 
 // 当前域名检测状态（由 JS 在浏览器端实时获取）
 const domainInfo = ref(getDetectedDomainInfo())
 
-const cleanPrefix = computed(() => cleanSubdomainPrefix(subPrefix.value))
+const effectiveSep = computed(() =>
+  resolveEffectiveSeparator(domainInfo.value, separatorMode.value)
+)
+
+const maxPrefixLen = computed(() =>
+  computeMaxPrefixLength(domainInfo.value, effectiveSep.value)
+)
+
+const cleanPrefix = computed(() =>
+  sanitizeSubdomainPrefix(subPrefix.value, maxPrefixLen.value)
+)
+
+const longUrlInputLen = computed(() => Array.from(longUrl.value.trim()).length)
 
 const assembledPrefix = computed(() => {
   const info = domainInfo.value
-  const host = cleanPrefix.value ? `${cleanPrefix.value}.${info.rootHost}` : info.fullHost
+  const host = cleanPrefix.value
+    ? `${cleanPrefix.value}${effectiveSep.value}${info.hostnameOnly}${info.portSuffix}`
+    : info.fullHost
   return `${info.protocol}//${host}${info.pathname}#`
 })
 
 const domainSuffixAddon = computed(() => {
   const info = domainInfo.value
   return cleanPrefix.value
-    ? `.${info.rootHost}${info.pathname}#`
+    ? `${effectiveSep.value}${info.fullHost}${info.pathname}#`
     : `${info.fullHost}${info.pathname}#`
 })
+
+function cycleSeparator() {
+  const order: PrefixSeparator[] = ['auto', '_', '-', '.']
+  const idx = order.indexOf(separatorMode.value)
+  separatorMode.value = order[(idx + 1) % order.length]!
+}
 
 // 编码结果状态
 const latestHash = ref('')
@@ -109,9 +135,15 @@ watch([longUrl, lockPassword, charsetMode], () => {
   refreshEncode()
 })
 
-watch(subPrefix, (val) => {
+// 实时过滤非法字符并截断超出上限的前缀长度
+watch([subPrefix, maxPrefixLen], ([val, limit]) => {
+  const sanitized = sanitizeSubdomainPrefix(val, limit)
+  if (val !== sanitized) {
+    subPrefix.value = sanitized
+    return
+  }
   try {
-    localStorage.setItem('hash_shortener_sub_prefix', cleanSubdomainPrefix(val))
+    localStorage.setItem('hash_shortener_sub_prefix', sanitized)
   } catch {
     // 忽略无痕模式限制
   }
@@ -200,7 +232,9 @@ onMounted(() => {
   domainInfo.value = getDetectedDomainInfo()
   try {
     const saved = localStorage.getItem('hash_shortener_sub_prefix')
-    if (saved !== null) subPrefix.value = saved
+    if (saved !== null) {
+      subPrefix.value = sanitizeSubdomainPrefix(saved, maxPrefixLen.value)
+    }
   } catch {
     // 忽略存储限制
   }
@@ -242,6 +276,7 @@ onMounted(() => {
               <UInput
                 v-model="unlockPassword"
                 type="password"
+                :maxlength="MAX_PASSWORD_LENGTH"
                 placeholder="请输入创建短链时设置的密码"
                 icon="i-lucide-lock"
                 class="w-full"
@@ -316,7 +351,7 @@ onMounted(() => {
 
           <div class="flex items-center gap-2">
             <UBadge color="success" variant="subtle" size="md">100% 浏览器本地运算</UBadge>
-            <UBadge color="primary" variant="subtle" size="md">支持泛解析路由</UBadge>
+            <UBadge color="primary" variant="subtle" size="md">同级泛解析防证书报错</UBadge>
             <UButton
               color="neutral"
               variant="ghost"
@@ -353,7 +388,10 @@ onMounted(() => {
             <div class="space-y-4">
               <UFormField label="待缩短长链接（含密码 / Token 也不会上传服务器）">
                 <template #hint>
-                  <div class="flex items-center gap-2">
+                  <div class="flex items-center gap-2.5">
+                    <span class="text-xs text-slate-500 font-mono">
+                      {{ longUrlInputLen }} / {{ MAX_LONG_URL_LENGTH }}
+                    </span>
                     <UButton
                       size="xs"
                       color="primary"
@@ -373,6 +411,7 @@ onMounted(() => {
                 <UTextarea
                   v-model="longUrl"
                   :rows="3"
+                  :maxlength="MAX_LONG_URL_LENGTH"
                   placeholder="粘贴 http:// 或 https:// 开头的长链接..."
                   class="w-full font-mono text-sm"
                 />
@@ -380,8 +419,8 @@ onMounted(() => {
 
               <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <UFormField
-                  label="域名前缀（JS 自动获取当前域名拼接）"
-                  :help="domainInfo.isWeb ? `当前检测域名: ${domainInfo.fullHost}` : '本地/预览模式，部署后自动读取真实域名'"
+                  label="域名前缀（子域名自动用 _ 同级拼接防证书报错）"
+                  :help="`前缀限制 ${cleanPrefix.length}/${maxPrefixLen} 字符（符合 DNS 单级 63 字符上限），点右侧连接符可切换 _ / - / .`"
                 >
                   <UFieldGroup class="w-full">
                     <UBadge color="neutral" variant="subtle" size="lg" class="font-mono shrink-0">
@@ -389,28 +428,31 @@ onMounted(() => {
                     </UBadge>
                     <UInput
                       v-model="subPrefix"
+                      :maxlength="maxPrefixLen"
                       placeholder="如 s（可留空）"
-                      class="flex-1 min-w-[72px] font-mono"
+                      class="flex-1 min-w-[68px] font-mono"
                     />
-                    <UBadge
+                    <UButton
                       color="neutral"
                       variant="subtle"
-                      size="lg"
-                      class="font-mono max-w-[50%] truncate shrink-0"
-                      :title="assembledPrefix"
+                      size="md"
+                      class="font-mono max-w-[52%] truncate shrink-0"
+                      :title="`点击切换连接符（当前模式: ${separatorMode} → 实际连接符: ${effectiveSep}）\n完整前缀: ${assembledPrefix}`"
+                      @click="cycleSeparator"
                     >
                       {{ domainSuffixAddon }}
-                    </UBadge>
+                    </UButton>
                   </UFieldGroup>
                 </UFormField>
 
                 <UFormField
                   label="可选访问密码（本地 AES-256-GCM）"
-                  help="留空则访客打开直接无感跳转"
+                  :help="`上限 ${MAX_PASSWORD_LENGTH} 字符，留空则访客打开直接无感跳转`"
                 >
                   <UInput
                     v-model="lockPassword"
                     type="password"
+                    :maxlength="MAX_PASSWORD_LENGTH"
                     icon="i-lucide-key-round"
                     placeholder="留空则不加密，打开直接跳转"
                     class="w-full font-mono"
@@ -547,7 +589,8 @@ onMounted(() => {
                 <UTextarea
                   v-model="decodeInput"
                   :rows="3"
-                  placeholder="粘贴如 https://s.xxx.com/#... 或直接粘贴 # 后面的符号"
+                  :maxlength="MAX_LONG_URL_LENGTH * 4"
+                  placeholder="粘贴如 https://s_sub.xxx.com/#... 或直接粘贴 # 后面的符号"
                   class="w-full font-mono text-sm"
                 />
               </UFormField>
@@ -556,6 +599,7 @@ onMounted(() => {
                 <UInput
                   v-model="decodePassword"
                   type="password"
+                  :maxlength="MAX_PASSWORD_LENGTH"
                   icon="i-lucide-lock"
                   placeholder="未加密链接留空即可"
                   class="w-full font-mono"
