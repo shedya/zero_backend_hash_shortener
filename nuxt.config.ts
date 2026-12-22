@@ -1,6 +1,6 @@
 // https://nuxt.com/docs/api/configuration/nuxt-config
 export default defineNuxtConfig({
-  // 纯前端静态站点（# 锚点仅在客户端浏览器解析，无需 SSR）
+  // 纯前端静态站点（# 锚点与密码框解析均在客户端浏览器本地完成，无需 SSR）
   ssr: false,
 
   modules: ['@nuxt/ui'],
@@ -33,16 +33,18 @@ export default defineNuxtConfig({
         { name: 'viewport', content: 'width=device-width, initial-scale=1' },
         {
           name: 'description',
-          content: '基于 Nuxt 5 + Nuxt UI + Cloudflare Workers Static Assets 的零后端高密度符号短链工具'
+          content: '基于 Nuxt 5 + Nuxt UI + Cloudflare Workers Static Assets 的零后端高密度符号短链与 Agent 密码框桥接工具'
         }
       ],
       link: [{ rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }]
     }
   },
 
-  // 关键：禁止 Nitro 在 Cloudflare CI 中自动生成带 main: "index.mjs" 的 wrangler.json
-  // 确保完全走根目录 wrangler.jsonc 的纯静态 Workers Static Assets（0 额度消耗）
+  // 预渲染首页与 /pwd 密码框专页，并禁止生成带 main 入口的 wrangler.json 以确保 0 额度纯静态托管
   nitro: {
+    prerender: {
+      routes: ['/', '/pwd']
+    },
     cloudflare: {
       deployConfig: false
     }

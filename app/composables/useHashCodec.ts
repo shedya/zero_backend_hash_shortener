@@ -3,7 +3,7 @@ export type PrefixSeparator = 'auto' | '_' | '-' | '.'
 
 export const MAX_LONG_URL_LENGTH = 2048
 export const MAX_PASSWORD_LENGTH = 64
-export const DEFAULT_MAX_PREFIX_LENGTH = 20
+export const DEFAULT_MAX_PREFIX_LENGTH = 32
 const DNS_MAX_LABEL_LENGTH = 63
 const DNS_MAX_HOSTNAME_LENGTH = 253
 
@@ -17,12 +17,14 @@ export interface EncodeResult {
 export interface DetectedDomainInfo {
   isWeb: boolean
   protocol: string
-  fullHost: string
-  hostnameOnly: string
+  /** 当前浏览器地址栏的原始 hostname（不含端口、不含路径） */
+  currentHostname: string
+  /** 剥离已拼接前缀（如 xxx_）后的干净基础主机名（例如 zero-backend-hash-shortener.btw.cx） */
+  baseHostname: string
   portSuffix: string
   hasSubdomain: boolean
   firstLabel: string
-  pathname: string
+  existingPrefix: string
 }
 
 // 32,768 个 100% NFC 稳定、全平台自带字体、无控制符的 BMP Unicode 符号表 (15 bits / char)
@@ -263,43 +265,61 @@ function checkHasSubdomain(hostname: string): boolean {
   return parts.length > rootLabelCount
 }
 
+/**
+ * 仅获取纯主机名（window.location.hostname），绝不拼接页面路径 pathname 或参数，
+ * 且若当前访问的域名本身已带 `前缀_`（如 app-paseo-sh_zero-backend-hash-shortener.btw.cx），
+ * 自动还原出干净的基础主机名 `zero-backend-hash-shortener.btw.cx`，避免重复叠加前缀。
+ */
 export function getDetectedDomainInfo(): DetectedDomainInfo {
-  const fallbackHost = 'sub.yourdomain.com'
+  const fallbackHost = 'zero-backend-hash-shortener.btw.cx'
   if (typeof window === 'undefined') {
     return {
       isWeb: false,
       protocol: 'https:',
-      fullHost: fallbackHost,
-      hostnameOnly: fallbackHost,
+      currentHostname: fallbackHost,
+      baseHostname: fallbackHost,
       portSuffix: '',
       hasSubdomain: true,
-      firstLabel: 'sub',
-      pathname: '/'
+      firstLabel: 'zero-backend-hash-shortener',
+      existingPrefix: ''
     }
   }
+
   const proto = window.location.protocol
-  const host = window.location.host || ''
-  const isRealHost = Boolean(host) && host !== 'unused.url' && !host.endsWith('.usercontent.goog')
+  const rawHostname = window.location.hostname || ''
+  const isRealHost =
+    Boolean(rawHostname) &&
+    rawHostname !== 'unused.url' &&
+    !rawHostname.endsWith('.usercontent.goog')
+
   const isWeb = (proto === 'http:' || proto === 'https:') && isRealHost
   const protocol = isWeb ? proto : 'https:'
-  const fullHost = isWeb ? host : fallbackHost
-  const hostnameOnly = isWeb && window.location.hostname ? window.location.hostname : fallbackHost
+  const currentHostname = isWeb ? rawHostname : fallbackHost
   const portSuffix = isWeb && window.location.port ? `:${window.location.port}` : ''
-  const hasSubdomain = checkHasSubdomain(hostnameOnly)
-  const firstLabel = hostnameOnly.split('.')[0] || ''
-  const rawPath = isWeb && window.location.pathname ? window.location.pathname : '/'
-  const normalizedPath = rawPath.replace(/\/index\.html?$/i, '/')
-  const pathname = normalizedPath.startsWith('/') ? normalizedPath : '/' + normalizedPath
+
+  // 拆分首级标签：若当前访问域名已包含 `前缀_`（如 app-paseo-sh_zero-...），剥离出基础主机名
+  const labels = currentHostname.split('.')
+  const rawFirst = labels[0] || ''
+  let existingPrefix = ''
+  let cleanFirst = rawFirst
+  const underIdx = rawFirst.indexOf('_')
+  if (underIdx > 0 && underIdx < rawFirst.length - 1) {
+    existingPrefix = rawFirst.slice(0, underIdx)
+    cleanFirst = rawFirst.slice(underIdx + 1)
+  }
+
+  const baseHostname = [cleanFirst, ...labels.slice(1)].join('.')
+  const hasSubdomain = checkHasSubdomain(baseHostname)
 
   return {
     isWeb,
     protocol,
-    fullHost,
-    hostnameOnly,
+    currentHostname,
+    baseHostname,
     portSuffix,
     hasSubdomain,
-    firstLabel,
-    pathname
+    firstLabel: cleanFirst,
+    existingPrefix
   }
 }
 
@@ -308,8 +328,6 @@ export function resolveEffectiveSeparator(
   mode: PrefixSeparator = 'auto'
 ): '_' | '-' | '.' {
   if (mode !== 'auto') return mode
-  // 若当前已是二级子域名（如 app.example.com），默认用 _ 拼接成 s_app.example.com，避免产生无 SSL 证书的三级子域名
-  // 若当前是裸根域名（如 example.com），则用 . 拼接成 s.example.com
   return info.hasSubdomain ? '_' : '.'
 }
 
@@ -317,7 +335,7 @@ export function computeMaxPrefixLength(
   info: DetectedDomainInfo,
   sep: '_' | '-' | '.'
 ): number {
-  const byTotalHost = DNS_MAX_HOSTNAME_LENGTH - 1 - info.hostnameOnly.length
+  const byTotalHost = DNS_MAX_HOSTNAME_LENGTH - 1 - info.baseHostname.length
   const bySingleLabel =
     sep === '.'
       ? DNS_MAX_LABEL_LENGTH
@@ -325,16 +343,90 @@ export function computeMaxPrefixLength(
   return Math.max(1, Math.min(DEFAULT_MAX_PREFIX_LENGTH, bySingleLabel, byTotalHost))
 }
 
-export function sanitizeSubdomainPrefix(rawPrefix: string, maxLen = DEFAULT_MAX_PREFIX_LENGTH): string {
-  // 仅保留合法子域名字符 a-z, 0-9, _, -，去除首尾连接符并严格限制长度
-  const cleaned = (rawPrefix || '')
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\//i, '')
-    .replace(/[#/?].*$/, '')
+/**
+ * 从任意输入（完整带密码链接 https://user:pwd@app.paseo.sh:8443/path?a=1 或裸域名）
+ * 严格只提取纯主机名（hostname: app.paseo.sh），丢弃协议、账号密码、端口、路径和参数。
+ */
+export function extractPureHostnameFromAnyInput(raw: string): string {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return ''
+
+  // 若包含 URL 结构特征（协议、斜杠、问号、#、@、端口冒号），用 URL 解析器严格只取 hostname
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) || /[/?#@:]/.test(trimmed)) {
+    const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)
+      ? trimmed
+      : 'https://' + trimmed.replace(/^\/+/, '')
+    try {
+      const u = new URL(withScheme)
+      if (u.hostname) return u.hostname.toLowerCase()
+    } catch {
+      // 解析失败时手工剥离协议、认证信息、路径与端口
+    }
+    return trimmed
+      .toLowerCase()
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+      .replace(/[#/?].*$/, '')
+      .replace(/^.*@/, '')
+      .replace(/:\d+$/, '')
+  }
+
+  return trimmed.toLowerCase()
+}
+
+export function normalizePrefixInput(
+  rawPrefix: string,
+  maxLen = DEFAULT_MAX_PREFIX_LENGTH,
+  convertDotToHyphen = true
+): string {
+  let cleaned = extractPureHostnameFromAnyInput(rawPrefix)
+
+  if (convertDotToHyphen) {
+    cleaned = cleaned.replace(/[.:\s]+/g, '-')
+  }
+
+  cleaned = cleaned
     .replace(/[^a-z0-9_-]/g, '')
+    .replace(/-{2,}/g, '-')
+    .replace(/_{2,}/g, '_')
     .replace(/^[_-]+/, '')
+
   return cleaned.slice(0, Math.max(1, maxLen))
+}
+
+export function sanitizeSubdomainPrefix(
+  rawPrefix: string,
+  maxLen = DEFAULT_MAX_PREFIX_LENGTH,
+  convertDotToHyphen = true
+): string {
+  return normalizePrefixInput(rawPrefix, maxLen, convertDotToHyphen).replace(/[_-]+$/, '')
+}
+
+export function extractHostSlugFromUrl(
+  rawUrl: string,
+  maxLen = DEFAULT_MAX_PREFIX_LENGTH,
+  convertDotToHyphen = true
+): string {
+  const trimmed = (rawUrl || '').trim()
+  if (!trimmed) return ''
+  try {
+    const withProto = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ? trimmed : 'https://' + trimmed
+    const u = new URL(withProto)
+    if (!u.hostname) return ''
+    return sanitizeSubdomainPrefix(u.hostname, maxLen, convertDotToHyphen)
+  } catch {
+    return ''
+  }
+}
+
+export function buildShortOrigin(
+  info: DetectedDomainInfo,
+  cleanPrefix: string,
+  sep: '_' | '-' | '.'
+): string {
+  const host = cleanPrefix
+    ? `${cleanPrefix}${sep}${info.baseHostname}${info.portSuffix}`
+    : `${info.baseHostname}${info.portSuffix}`
+  return `${info.protocol}//${host}`
 }
 
 export function useHashCodec() {
